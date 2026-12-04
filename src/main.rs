@@ -1,3 +1,8 @@
+extern crate core;
+
+mod error;
+mod config;
+
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -16,9 +21,11 @@ use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use serde::de::Expected;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::sleep;
+use crate::config::AppConfig;
 
 const CACHE_SCHEMA_VERSION: &str = "v1-prompt-1";
 
@@ -36,14 +43,10 @@ const ILS_VISION_MODEL: &str = LOCAL_VISION_MODEL;
 
 const OPENAI_VISION_ENDPOINT: & str = "https://api.openai.com/v1/chat/completions";
 const OPENAI_VISION_MODEL: &str = "gpt-4o-mini";
-const VENICE_VISION_ENDPOINT: &str = "https://api.venice.ai/v1/chat/completions";
-const VENICE_VISION_MODEL: &str = "liquid/lfm3-v1-2b";
+const VENICE_VISION_ENDPOINT: &str = "https://api.venice.ai/api/v1/chat/completions";
+const VENICE_VISION_MODEL: &str = "mistral-small-3-2-24b-instruct";
 const LOCAL_VISION_ENDPOINT: &str = "http://localhost:1234/v1/chat/completions";
 const LOCAL_VISION_MODEL: &str = "liquid/lfm3-v1-2b";
-
-const SUPPORTED_IMAGE_EXTENSIONS: [&str; 10] = ["jpg", "jpeg", "png", "gif", "bmp", "tiff", "webp", "svg", "ico", "heic"];
-const SUPPORTED_OPENAI_ENDPOINTS: [&str; 5] = ["/v1/models", "/v1/responses", "/v1/chat/completions", "/v1/completions", "/v1/embeddings"];
-const SUPPORTED_LMS_ENDPOINTS: [&str; 5] = ["/api/v1/models","/api/v1/chat","/api/v1/models/load", "/api/v1/models/download", "/api/v1/models/download/status/:job_id"];
 
 #[derive(Parser, Debug)]
 #[command(name = "ils", about = "ls-like image classifier and describer")]
@@ -51,6 +54,10 @@ struct Cli {
     /// Paths to image files or directories
     #[arg(default_value = ".")]
     paths: Vec<PathBuf>,
+
+    /// Start in an interactive mode
+    #[arg(long)]
+    interactive: bool,
 
     /// Detailed listing with type, dimensions, size, and summary
     #[arg(short = 'l', long)]
@@ -72,8 +79,8 @@ struct Cli {
     #[arg(short = 'q', long)]
     query: Option<String>,
 
-    /// Sort output by property
-    #[arg(short = 's', long, value_enum, default_value_t = SortKey::Name)]
+    /// Sort output by property `SortKey`
+    #[arg(long, value_enum, default_value_t = SortKey::Name)]
     sort: SortKey,
 
     /// Reverse sort order
@@ -81,28 +88,44 @@ struct Cli {
     reverse: bool,
 
     /// Request high-detail vision analysis for dense text, charts, or receipts
-    #[arg(long, default_value_t = false)]
+    #[arg(long)]
     high_detail: bool,
 
-    /// Maximum concurrent vision model requests
-    #[arg(short = 'c', long, default_value_t = 4)]
-    concurrency: usize,
+    /// Maximum concurrent vision model requests (defaults to ILS_CONCURRENCY)
+    #[arg(long)]
+    concurrency: Option<usize>,
+
+    /// Override cache directory (defaults to ILS_CACHE_DIR or OS cache dir)
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
 
     /// Bypass local cache and force fresh classification
     #[arg(long)]
     no_cache: bool,
+
+    /// Do not send system prompt
+    #[arg(long)]
+    no_prompt: bool,
+
+    /// Do not send response format
+    #[arg(long)]
+    no_format: bool,
 
     /// Print matching file paths only (one per line)
     #[arg(long)]
     paths_only: bool,
 
     /// Output entries as JSON array
-    #[arg(short = 'j', long)]
+    #[arg(long)]
     json: bool,
 
     /// Preview matching files and cache status without calling the vision API
     #[arg(long)]
     dry_run: bool,
+
+    /// GET available models and filter `supportsVision && supportsResponseSchema && !offline`
+    #[arg(long)]
+    list_models: bool,
 
     /// Override `ILS_VISION_ENDPOINT`
     #[arg(long)]
@@ -111,6 +134,14 @@ struct Cli {
     /// Override `ILS_VISION_MODEL`
     #[arg(long)]
     vision_model: Option<String>,
+
+    /// Override TTY color settings
+    #[arg(short = 'c', long)]
+    color: bool,
+
+    /// Take a peak at the prompts
+    #[arg(long)]
+    peek: bool,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, ValueEnum)]
@@ -306,8 +337,8 @@ struct AssistantMessage {
 
 impl VisionClient {
     fn from_env() -> Result<Self> {
-        let api_key = std::env::var("OPENAI_API_KEY")
-            .context("OPENAI_API_KEY environment variable is not set")?;
+        let api_key = std::env::var("VISION_API_KEY")
+            .context("VISION_API_KEY environment variable is not set")?;
         let endpoint = std::env::var("ILS_VISION_ENDPOINT")
             .unwrap_or_else(|_| ILS_VISION_ENDPOINT.to_string());
         let model = std::env::var("ILS_VISION_MODEL")
@@ -326,12 +357,27 @@ impl VisionClient {
         })
     }
 
+    fn from_config(config: &AppConfig) -> Result<Self> {
+        let http = Client::builder()
+            .timeout(config.timeout)
+            .build()
+            .context("failed to build HTTP client")?;
+
+        Ok(Self {
+            http,
+            endpoint: config.vision_endpoint.clone(),
+            api_key: config.api_key.clone(),
+            model: config.vision_model.clone(),
+        })
+    }
+
     async fn classify(
         &self,
         path: &Path,
         file_bytes: &[u8],
         high_detail: bool,
     ) -> Result<CachedClassification> {
+        // TODO: low res images (unless high_detail is true), batch up to `max_image_inputs` per request
         let mime = mime_for_path(path);
         let b64 = BASE64.encode(file_bytes);
         let data_url = format!("data:{mime};base64,{b64}");
@@ -348,14 +394,14 @@ impl VisionClient {
             "messages": [
                 {
                     "role": "system",
-                    "content": SYSTEM_PROMPT
+                    "content": AppConfig::DEFAULT_SYSTEM_PROMPT
                 },
                 {
                     "role": "user",
                     "content": [
                         {
                             "type": "text",
-                            "text": format!("Classify and describe this image file for a terminal listing tool. Filename: \"{filename}\"")
+                            "text": format!("{} \"{filename}\"", AppConfig::DEFAULT_PROMPT)
                         },
                         {
                             "type": "image_url",
@@ -461,6 +507,8 @@ impl VisionClient {
         let parsed: CachedClassification = serde_json::from_str(&content)
             .with_context(|| format!("failed parsing structured JSON from model: {content}"))?;
 
+        println!("Parsed: {:#?}", parsed);
+
         Ok(parsed)
     }
 }
@@ -488,10 +536,10 @@ fn run_dry_run(files: &[PathBuf], cache: &CacheStore, no_cache: bool) -> Result<
 
         let status = if !no_cache && cache.get(&key).is_some() {
             cached_count += 1;
-            "cached"
+            "✔️ cached"
         } else {
             miss_count += 1;
-            "miss"
+            "❌ miss"
         };
 
         println!(
@@ -513,20 +561,36 @@ fn run_dry_run(files: &[PathBuf], cache: &CacheStore, no_cache: bool) -> Result<
 
     Ok(())
 }
+fn run_list_models(vlc: &VisionClient) -> Result<()> {
+    //let models = vlc.list_models().await?;
+    let models = ["model1", "model2"];
+    for model in models {
+        println!("{model:?}");
+    }
+    Ok(())
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    dotenvy::dotenv().ok();
+    let config = Arc::new(AppConfig::from_env()?);//AppConfig::load(&cli)?);
     let vision = Arc::new(VisionClient::from_env()?);
     let cache = Arc::new(CacheStore::new(&vision.model)?);
-    let semaphore = Arc::new(Semaphore::new(cli.concurrency.max(1)));
+    let semaphore = Arc::new(Semaphore::new(config.concurrency.max(1usize)));
 
     //println!("Starting image processing...");
+    if cli.list_models {
+        return run_list_models(&vision);
+    }
 
     let files = collect_image_files(&cli.paths, cli.recursive)?;
     if cli.dry_run {
-        println!("Settings: {:?}", cli);
+        println!("Config: {:#?}", config);
+
+        println!("CLI Args: {:#?}", cli);
         return run_dry_run(&files, &cache, cli.no_cache);
+
     }
 
     let allowed_types: HashSet<String> = cli
@@ -597,6 +661,21 @@ async fn main() -> Result<()> {
         if cli.long {
             let dims = format!("{}x{}", entry.width, entry.height);
             let size = human_bytes(entry.bytes);
+            if entries.len() == 1 {
+                println!("{}\nMETA", entry.file);
+                println!("Width: {}", entry.width);
+                println!("Height: {}", entry.height);
+                println!("Bytes: {} ({})", entry.bytes, size);
+                println!("Date: {:?}", entry.mtime);
+                println!("CACHE DATA");
+                println!("Type: {}", entry.r#type.as_str());
+                println!("Summary: {}", entry.summary);
+                println!("Tags: {}", entry.tags.join(", "));
+                println!("Has Text: {}", entry.has_text);
+                println!("OCR Excerpt: {}", entry.ocr_excerpt.clone().unwrap_or("None".to_string()));
+                println!("Confidence: {0:.2}", entry.confidence);
+                break;
+            }
             if is_tty {
                 println!(
                     "[{:<10}] {:>9} {:>7}  {:<46} {}",
@@ -629,7 +708,7 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
-}
+} // main()
 
 fn collect_image_files(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
